@@ -3,7 +3,6 @@ package gwell
 import (
 	"bytes"
 	"encoding/hex"
-	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -356,138 +355,45 @@ func TestCallTimeoutSleepingCamera(t *testing.T) {
 	}
 }
 
-// TestPeekSleepCooldown covers peek mode (wake=0): after the camera ends
-// its live view and goes to sleep, reconnects are refused until the sleep
-// cooldown passes, so redial loops cannot keep the camera awake.
-func TestPeekSleepCooldown(t *testing.T) {
+// TestProbeDevice covers the presence check used by wake=0: it must report
+// whether the camera is registered without sending it a CALLING frame.
+func TestProbeDevice(t *testing.T) {
 	token := testToken(t)
-	world := startMockWorld(t, token)
-	defer world.close()
 
-	peekCfg := testConfig(world, token)
-	peekCfg.Peek = true
-	peekCooldowns.Delete(peekCfg.DeviceMAC) // tests share the package-level table
+	t.Run("present", func(t *testing.T) {
+		world := startMockWorld(t, token)
+		defer world.close()
 
-	// run one peek session to completion: the mock camera streams for
-	// ~5s and then goes quiet (battery save)
-	client := NewClient(peekCfg)
-	client.silentTimeout = 500 * time.Millisecond
-	defer client.Close()
-	if err := client.Dial(); err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	if err := client.Handshake(); err != nil {
-		t.Fatalf("Handshake: %v", err)
-	}
-
-	deadline := time.Now().Add(20 * time.Second)
-	var silentErr error
-	for silentErr == nil && time.Now().Before(deadline) {
-		if _, err := client.ReadMedia(); err != nil {
-			silentErr = err
+		present, err := ProbeDevice(testConfig(world, token))
+		if err != nil {
+			t.Fatalf("ProbeDevice: %v", err)
 		}
-	}
-	if !errors.Is(silentErr, ErrSilent) {
-		t.Fatalf("session end: got %v, want ErrSilent", silentErr)
-	}
-
-	// a reconnect during the cooldown must be refused instantly, without
-	// contacting the camera at all
-	client2 := NewClient(peekCfg)
-	defer client2.Close()
-	start := time.Now()
-	err := client2.Dial()
-	if err == nil {
-		t.Fatal("dial during peek cooldown unexpectedly succeeded")
-	}
-	if !strings.Contains(err.Error(), "peek cooldown") {
-		t.Errorf("cooldown error: got %q", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Errorf("cooldown refusal took %s, want an instant failure", elapsed)
-	}
-
-	// once the cooldown expires, peeks go through again
-	peekCooldowns.Store(peekCfg.DeviceMAC, time.Now().Add(-time.Second))
-	client3 := NewClient(peekCfg)
-	defer client3.Close()
-	if err := client3.Dial(); err != nil {
-		t.Errorf("dial after cooldown expiry: %v", err)
-	}
-
-	// non-peek sessions ignore the cooldown entirely
-	world.camMu.Lock()
-	world.silentCamera = true
-	world.camMu.Unlock()
-	peekCooldowns.Store(peekCfg.DeviceMAC, time.Now().Add(time.Minute))
-	normalCfg := testConfig(world, token)
-	normalCfg.CallTimeout = 500 * time.Millisecond
-	client4 := NewClient(normalCfg)
-	defer client4.Close()
-	if err := client4.Dial(); err == nil || !strings.Contains(err.Error(), "not answering") {
-		t.Errorf("non-peek dial: got %v, want the silent-camera failure", err)
-	}
-}
-
-// TestSleepCooldownConfigurable verifies a custom (short) cooldown via
-// Config.SleepCooldown and its disable switch.
-func TestSleepCooldownConfigurable(t *testing.T) {
-	token := testToken(t)
-	world := startMockWorld(t, token)
-	defer world.close()
-
-	peekCfg := testConfig(world, token)
-	peekCfg.Peek = true
-	peekCfg.SleepCooldown = 1200 * time.Millisecond
-	peekCooldowns.Delete(peekCfg.DeviceMAC) // tests share the package-level table
-
-	client := NewClient(peekCfg)
-	client.silentTimeout = 500 * time.Millisecond
-	defer client.Close()
-	if err := client.Dial(); err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	if err := client.Handshake(); err != nil {
-		t.Fatalf("Handshake: %v", err)
-	}
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		if _, err := client.ReadMedia(); err != nil {
-			if !errors.Is(err, ErrSilent) {
-				t.Fatalf("session end: %v", err)
-			}
-			break
+		if !present {
+			t.Fatal("ProbeDevice reported absent")
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("stream never went silent")
+
+		world.camMu.Lock()
+		calls := world.callingCount
+		world.camMu.Unlock()
+		if calls != 0 {
+			t.Fatalf("probe sent %d CALLING frames, want 0", calls)
 		}
-	}
+	})
 
-	// refused while the 1.2s cooldown is active
-	client2 := NewClient(peekCfg)
-	defer client2.Close()
-	if err := client2.Dial(); err == nil || !strings.Contains(err.Error(), "peek cooldown") {
-		t.Errorf("during cooldown: got %v, want refusal", err)
-	}
+	t.Run("absent", func(t *testing.T) {
+		world := startMockWorld(t, token)
+		defer world.close()
 
-	// allowed once it expires
-	time.Sleep(1300 * time.Millisecond)
-	client3 := NewClient(peekCfg)
-	defer client3.Close()
-	if err := client3.Dial(); err != nil {
-		t.Errorf("after cooldown expiry: %v", err)
-	}
+		world.camMu.Lock()
+		world.cameraMissing = true
+		world.camMu.Unlock()
 
-	// a disabled cooldown records nothing at all
-	disabled := &Client{cfg: Config{Peek: true, SleepCooldown: -1, DeviceMAC: "DISABLEDTEST"}}
-	disabled.notePeekSleep()
-	if _, ok := peekCooldowns.Load(disabled.deviceKey()); ok {
-		t.Error("cooldown recorded despite SleepCooldown < 0")
-	}
-
-	// and the default applies when unset
-	def := &Client{cfg: Config{Peek: true, DeviceMAC: "DEFAULTTEST"}}
-	if got := def.sleepCooldown(); got != peekSleepCooldown {
-		t.Errorf("default cooldown: got %s, want %s", got, peekSleepCooldown)
-	}
+		present, err := ProbeDevice(testConfig(world, token))
+		if err != nil {
+			t.Fatalf("ProbeDevice: %v", err)
+		}
+		if present {
+			t.Fatal("ProbeDevice reported present for an unregistered camera")
+		}
+	})
 }

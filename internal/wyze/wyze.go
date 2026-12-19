@@ -2,6 +2,7 @@ package wyze
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -147,18 +148,8 @@ func dialGwell(rawURL string) (core.Producer, error) {
 		}
 	}
 	if wakeDisabled(u.Query()) {
-		// peek mode: no wakeup happens (OnWakeup is nil), so don't wait
-		// out the long battery-camera retry window either, and let the
-		// camera sleep after it ends its live view
 		cfg.CallTimeout = peekCallTimeout
-		cfg.Peek = true
-		if v := u.Query().Get("cooldown"); v != "" {
-			d, err := parseSleepCooldown(v)
-			if err != nil {
-				return nil, err
-			}
-			cfg.SleepCooldown = d
-		}
+		return dialGwellPeek(cfg, rawURL, mac)
 	}
 
 	return gwell.NewProducer(cfg, rawURL)
@@ -169,27 +160,78 @@ func dialGwell(rawURL string) (core.Producer, error) {
 // one stays silent, so there is nothing to wait for.
 const peekCallTimeout = 8 * time.Second
 
-// parseSleepCooldown parses the cooldown= URL parameter: a Go duration
-// ("90s", "2m") or a plain number of seconds ("90"). Zero disables the
-// peek sleep cooldown.
-func parseSleepCooldown(s string) (time.Duration, error) {
-	if d, err := time.ParseDuration(s); err == nil {
-		if d < 0 {
-			return 0, fmt.Errorf("wyze: negative cooldown %q", s)
+// peekFreshMedia is used when a peek consumer disconnects before the camera's
+// own end is observed: recent media means the camera was still streaming and
+// a reconnect may reattach, while stale media means the live view had ended.
+const peekFreshMedia = 5 * time.Second
+
+type peekState int
+
+const (
+	peekUnknown peekState = iota
+	peekStreaming
+	peekEnding
+	peekAsleep
+)
+
+var peekStates sync.Map // MAC -> peekState
+
+// peekProducer marks a wake=0 producer as non-retryable. The stream layer
+// closes its consumer instead of reconnecting after the camera ends its
+// live view.
+type peekProducer struct {
+	*gwell.Producer
+	mac string
+}
+
+func (p *peekProducer) Start() error {
+	err := p.Producer.Start()
+	if errors.Is(err, gwell.ErrSilent) || p.Producer.LastMediaAge() >= peekFreshMedia {
+		peekStates.Store(p.mac, peekEnding)
+	}
+	if err == nil {
+		err = errors.New("session ended")
+	}
+	log.Debug().Err(err).Str("mac", p.mac).Msg("gwell: peek session ended")
+	return fmt.Errorf("%w: %v", core.ErrNoReconnect, err)
+}
+
+// dialGwellPeek only calls the camera when Mars reports it present after it
+// has been observed absent. It never sends a cloud wake or CALLING while the
+// camera is still in its post-live-view tail.
+func dialGwellPeek(cfg gwell.Config, rawURL, mac string) (core.Producer, error) {
+	state, _ := peekStates.Load(mac)
+	st, _ := state.(peekState)
+
+	if st == peekEnding || st == peekAsleep {
+		present, err := gwell.ProbeDevice(cfg)
+		if err != nil {
+			return nil, err
 		}
-		if d == 0 {
-			return -1, nil // zero: cooldown disabled
+		if !present {
+			peekStates.Store(mac, peekAsleep)
+			return nil, fmt.Errorf("%w: gwell: camera is asleep", core.ErrNoReconnect)
 		}
-		return d, nil
+		if st == peekEnding {
+			return nil, fmt.Errorf("%w: gwell: camera is still ending its live view", core.ErrNoReconnect)
+		}
 	}
-	secs, err := strconv.Atoi(s)
-	if err != nil || secs < 0 {
-		return 0, fmt.Errorf("wyze: invalid cooldown %q (use seconds, e.g. 90 or 90s)", s)
+
+	prod, err := gwell.NewProducer(cfg, rawURL)
+	if err != nil {
+		switch {
+		case errors.Is(err, gwell.ErrDeviceAbsent):
+			peekStates.Store(mac, peekAsleep)
+			return nil, fmt.Errorf("%w: %v", core.ErrNoReconnect, err)
+		case errors.Is(err, gwell.ErrSilent), errors.Is(err, gwell.ErrCameraSilent):
+			peekStates.Store(mac, peekEnding)
+			return nil, fmt.Errorf("%w: %v", core.ErrNoReconnect, err)
+		}
+		return nil, err
 	}
-	if secs == 0 {
-		return -1, nil
-	}
-	return time.Duration(secs) * time.Second, nil
+
+	peekStates.Store(mac, peekStreaming)
+	return &peekProducer{Producer: prod, mac: mac}, nil
 }
 
 // wakeDisabled reports whether the source URL opts out of cloud wakeups

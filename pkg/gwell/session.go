@@ -29,32 +29,23 @@ type Config struct {
 	// no wakeup is configured and the call should fail fast instead.
 	CallTimeout time.Duration
 
-	// Peek mode (wake=0): never wake the camera, connect only when it is
-	// already awake. After the camera ends its live view and goes to
-	// sleep, further dials are refused until the sleep cooldown passes so
-	// that reconnect attempts cannot keep the camera awake.
-	Peek bool
-
-	// SleepCooldown overrides the peek sleep cooldown for this source
-	// (URL parameter "cooldown"). Zero selects the 60s default; a negative
-	// value disables the cooldown entirely.
-	SleepCooldown time.Duration
+	// ProbeOnly stops Dial after the Mars device list has been resolved.
+	// Peek mode uses it to check whether the camera is registered (awake)
+	// without sending it any call or P2P traffic.
+	ProbeOnly bool
 }
 
 // ErrSilent reports a battery camera that ended its live view on its own
-// timer and stopped responding; peek sessions record a sleep cooldown
-// when they observe it.
+// timer and stopped responding.
 var ErrSilent = errors.New("gwell: camera went to sleep")
 
-// peekSleepCooldown suppresses new peek dials after a battery camera ended
-// its live view: the camera stays reachable for a short window after it
-// stops streaming, and immediate reconnects would restart it before it
-// can reach deep sleep.
-const peekSleepCooldown = 60 * time.Second
+// ErrDeviceAbsent reports that the camera is not registered with Mars,
+// typically because a battery camera is asleep.
+var ErrDeviceAbsent = errors.New("gwell: camera not present")
 
-// peekCooldowns maps device keys to the time until peek dials are allowed
-// again (package level: reconnects create fresh clients).
-var peekCooldowns sync.Map
+// ErrCameraSilent reports a camera that was listed by Mars but did not
+// answer the call, usually because it is still going to sleep.
+var ErrCameraSilent = errors.New("gwell: camera not answering")
 
 // defaultCallTimeout retries CALLING long enough for a sleeping battery
 // camera to be woken and connect.
@@ -165,6 +156,23 @@ func NewClient(cfg Config) *Client {
 	return c
 }
 
+// ProbeDevice reports whether the target camera is currently registered with
+// Mars. It stops after initInfo and never calls the camera or sends it any
+// P2P traffic.
+func ProbeDevice(cfg Config) (bool, error) {
+	cfg.ProbeOnly = true
+	c := NewClient(cfg)
+	defer c.Close()
+
+	if err := c.Dial(); err != nil {
+		if errors.Is(err, ErrDeviceAbsent) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // TargetDevice returns the device selected after Dial.
 func (c *Client) TargetDevice() DeviceInfo {
 	return c.targetDev
@@ -198,20 +206,9 @@ func (c *Client) nextSqnum() uint32 {
 
 // Dial performs the full session establishment: server discovery, certify,
 // device list, network detect, subscribe, CALLING and transport negotiation.
-// After Dial the caller must run Handshake and then ReadFrame in a loop.
+// With ProbeOnly it stops after the device list. After Dial the caller must
+// run Handshake and then ReadFrame in a loop.
 func (c *Client) Dial() error {
-	if c.cfg.Peek {
-		if until, ok := peekCooldowns.Load(c.deviceKey()); ok {
-			if until, ok := until.(time.Time); ok {
-				if remain := time.Until(until); remain > 0 {
-					return fmt.Errorf("gwell: peek cooldown for %s: camera went to sleep, waiting before the next attempt",
-						remain.Round(time.Second))
-				}
-				peekCooldowns.Delete(c.deviceKey())
-			}
-		}
-	}
-
 	if err := c.connect(); err != nil {
 		return fmt.Errorf("gwell: connect: %w", err)
 	}
@@ -220,6 +217,9 @@ func (c *Client) Dial() error {
 	}
 	if err := c.initInfo(); err != nil {
 		return fmt.Errorf("gwell: initInfo: %w", err)
+	}
+	if c.cfg.ProbeOnly {
+		return nil
 	}
 	c.networkDetect()
 	c.subscribe()
@@ -384,7 +384,7 @@ func (c *Client) initInfo() error {
 	}
 
 	if len(c.devices) == 0 {
-		return fmt.Errorf("no devices from InitInfoResp")
+		return fmt.Errorf("%w: no devices from InitInfoResp", ErrDeviceAbsent)
 	}
 
 	debugf("gwell: initInfo: %d devices, routing sessionID=0x%016X", len(c.devices), c.routingSessionID)
@@ -406,7 +406,7 @@ func (c *Client) selectTarget() error {
 				return nil
 			}
 		}
-		return fmt.Errorf("device with TID 0x%016X not in device list", c.cfg.DeviceTID)
+		return fmt.Errorf("%w: device with TID 0x%016X not in device list", ErrDeviceAbsent, c.cfg.DeviceTID)
 	}
 	if c.cfg.DeviceMAC == "" {
 		c.targetDev = c.devices[0]
@@ -424,7 +424,7 @@ func (c *Client) selectTarget() error {
 	for _, d := range c.devices {
 		names = append(names, d.Name)
 	}
-	return fmt.Errorf("device with MAC %s not in device list %v", mac, names)
+	return fmt.Errorf("%w: device with MAC %s not in device list %v", ErrDeviceAbsent, mac, names)
 }
 
 func hasMacSuffix(name, mac string) bool {
@@ -624,7 +624,7 @@ func (c *Client) calling() error {
 	}
 
 	if callingPeerIP == nil && !gotMTPRes && len(c.relayAddrs) == 0 {
-		return fmt.Errorf("gwell: camera not answering the call (sleeping or offline)")
+		return fmt.Errorf("%w (sleeping or offline)", ErrCameraSilent)
 	}
 
 	// Reopen the socket as unconnected for multi-target media transport
@@ -1327,7 +1327,6 @@ func (c *Client) ReadMedia() (*MediaFrame, error) {
 
 	for !c.isClosed() {
 		if c.remoteStopped {
-			c.notePeekSleep()
 			return nil, fmt.Errorf("%w: camera stopped the session", ErrSilent)
 		}
 		if time.Since(lastHeartbeat) > 40*time.Second {
@@ -1360,7 +1359,6 @@ func (c *Client) ReadMedia() (*MediaFrame, error) {
 		// timer by going silent: surface that as an error so the consumer
 		// can redial instead of blocking forever
 		if !c.lastMedia.IsZero() && time.Since(c.lastMedia) > c.silentTimeout {
-			c.notePeekSleep()
 			return nil, fmt.Errorf("%w: battery save (no media for %s)", ErrSilent, c.silentTimeout)
 		}
 
@@ -1543,32 +1541,6 @@ func (c *Client) popMediaFrame() *MediaFrame {
 		return &MediaFrame{Kind: MediaVideo, Video: au}
 	}
 	return nil
-}
-
-// deviceKey identifies the camera for the peek cooldown table.
-func (c *Client) deviceKey() string {
-	if c.cfg.DeviceMAC != "" {
-		return c.cfg.DeviceMAC
-	}
-	return fmt.Sprintf("tid:%d", c.cfg.DeviceTID)
-}
-
-// sleepCooldown returns the effective peek sleep cooldown for this source.
-func (c *Client) sleepCooldown() time.Duration {
-	if c.cfg.SleepCooldown != 0 {
-		return c.cfg.SleepCooldown
-	}
-	return peekSleepCooldown
-}
-
-// notePeekSleep records the sleep cooldown in peek mode: reconnects must
-// not restart the camera before it reaches deep sleep. A negative
-// SleepCooldown disables the cooldown entirely.
-func (c *Client) notePeekSleep() {
-	if !c.cfg.Peek || c.sleepCooldown() < 0 {
-		return
-	}
-	peekCooldowns.Store(c.deviceKey(), time.Now().Add(c.sleepCooldown()))
 }
 
 // GetOutboundIP returns the local IP that routes to the given target.

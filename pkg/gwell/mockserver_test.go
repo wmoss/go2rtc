@@ -43,15 +43,17 @@ type mockWorld struct {
 	cameraMTPKey []byte
 
 	// camera state
-	camMu        sync.Mutex
-	camClient    *net.UDPAddr
-	camDataKCP   *KCPConn
-	camCtrlKCP   *KCPConn
-	camKey       *RC5Key
-	camStream    bool
-	camStarted   bool
-	silentCamera bool // simulates a sleeping battery camera: ignores CALLING
-	lastMeter    time.Time
+	camMu         sync.Mutex
+	camClient     *net.UDPAddr
+	camDataKCP    *KCPConn
+	camCtrlKCP    *KCPConn
+	camKey        *RC5Key
+	camStream     bool
+	camStarted    bool
+	silentCamera  bool // simulates a sleeping battery camera: ignores CALLING
+	cameraMissing bool // simulates an unregistered/asleep camera in initInfo
+	callingCount  int
+	lastMeter     time.Time
 
 	marsClient *net.UDPAddr
 
@@ -212,16 +214,25 @@ func (w *mockWorld) handleInitInfo(addr *net.UDPAddr) {
 	EncryptFrameMode2(resp, sk, w.pwdKey)
 	_, _ = w.marsConn.WriteToUDP(resp, addr)
 
-	// 0xA7 device list with a single GW_ camera
+	// 0xA7 device list with a single GW_ camera (or an empty list when the
+	// mock camera is asleep/not registered)
+	w.camMu.Lock()
+	missing := w.cameraMissing
+	w.camMu.Unlock()
+
 	payload := make([]byte, 8)
 	binary.LittleEndian.PutUint32(payload[0:4], 0)
-	binary.LittleEndian.PutUint16(payload[4:6], 1)
+	if missing {
+		binary.LittleEndian.PutUint16(payload[4:6], 0)
+	} else {
+		binary.LittleEndian.PutUint16(payload[4:6], 1)
 
-	entry := make([]byte, 44)
-	binary.LittleEndian.PutUint64(entry[0:8], mockCameraTID)
-	entry[8] = 1 // online
-	copy(entry[12:], mockDeviceName)
-	payload = append(payload, entry...)
+		entry := make([]byte, 44)
+		binary.LittleEndian.PutUint64(entry[0:8], mockCameraTID)
+		entry[8] = 1 // online
+		copy(entry[12:], mockDeviceName)
+		payload = append(payload, entry...)
+	}
 
 	list := make([]byte, 24+len(payload))
 	list[0] = ProtoSession
@@ -239,6 +250,7 @@ func (w *mockWorld) handleInitInfo(addr *net.UDPAddr) {
 // camera role and responds with the CALLING ACK and MTP_RES_RESPONSE.
 func (w *mockWorld) handleCalling(plain []byte) {
 	w.camMu.Lock()
+	w.callingCount++
 	silent := w.silentCamera
 	w.camMu.Unlock()
 	if silent {

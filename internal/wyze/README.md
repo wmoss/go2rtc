@@ -29,15 +29,16 @@ This source allows you to stream from [Wyze](https://wyze.com/) cameras using na
   session end and reconnects on the next consumer request.
 - Add `&wake=0` to a stream URL for a peek mode that never sends cloud
   wakeups: it connects only when the camera is already awake (e.g. from a
-  motion event or another active stream) and fails fast with "camera not
-  answering the call" while the camera sleeps. Combine it with a second
-  stream entry to preview motion-triggered live view without ringing the
-  doorbell awake on every click. After the camera ends its live view and
-  goes to sleep, peek dials are refused for a short cooldown window so
-  that automatic reconnects cannot keep the camera awake. The cooldown
-  defaults to 60 seconds and can be tuned per stream with `&cooldown=`
-  (Go duration like `90s`/`2m`, or plain seconds like `90`; `&cooldown=0`
-  disables it).
+  motion event or another active stream) and fails fast while the camera
+  sleeps. Combine it with a second stream entry to preview motion-triggered
+  live view without ringing the doorbell awake on every click. After the
+  camera ends its live view, the peek session stops and closes its RTSP
+  consumer instead of reconnecting. The next dial probes the Mars device list
+  without calling the camera: it stays idle while the camera is absent, and
+  calls only after the camera has disappeared and then reappeared (a real
+  wake). There is no fixed cooldown, but a wake during the short old-live-view
+  tail can still be missed; use a motion/ring event to trigger the stream if
+  every wake must be captured.
 - LAN-direct calls advertise the local IP in the CALLING frame; when the
   camera cannot reach it, the client falls back to relay-only calling
   automatically.

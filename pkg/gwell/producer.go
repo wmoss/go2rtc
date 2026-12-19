@@ -78,6 +78,15 @@ func NewProducer(cfg Config, source string) (*Producer, error) {
 	return prod, nil
 }
 
+// LastMediaAge reports how long ago the last media frame arrived. Zero means
+// no media was received.
+func (p *Producer) LastMediaAge() time.Duration {
+	if p.client == nil || p.client.lastMedia.IsZero() {
+		return 0
+	}
+	return time.Since(p.client.lastMedia)
+}
+
 // Start streams video access units and audio sub-frames to the attached
 // receivers until the session ends or the client is closed.
 func (p *Producer) Start() error {
