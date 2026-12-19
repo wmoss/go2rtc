@@ -573,7 +573,19 @@ func (c *Cloud) GetGwellCredentials(bareMAC string) (*GwellCredentials, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.RegisterGwellUser(cam.MAC)
+
+	cred, err := c.RegisterGwellUser(cam.MAC)
+	if err != nil {
+		return nil, err
+	}
+
+	// RegisterGwellUser caches under the cloud device ID (GW_...), while
+	// callers look up by bare MAC; keep both keys in sync.
+	c.tokensMu.Lock()
+	c.tokens[bareMAC] = cred
+	c.tokensMu.Unlock()
+
+	return cred, nil
 }
 
 // GetCameraByMACSuffix finds a camera whose cloud MAC ends with the given
