@@ -1,6 +1,13 @@
 package core
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+)
+
+// ErrNoReconnect marks a producer error that should end the stream instead
+// of being retried by the stream layer.
+var ErrNoReconnect = errors.New("producer ended permanently")
 
 const (
 	DirectionRecvonly = "recvonly"

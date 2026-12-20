@@ -17,19 +17,20 @@ type Stream struct {
 }
 
 func NewStream(source any) *Stream {
+	var s *Stream
+
 	switch source := source.(type) {
 	case string:
-		return &Stream{
+		s = &Stream{
 			producers: []*Producer{NewProducer(source)},
 		}
 	case []string:
-		s := new(Stream)
+		s = new(Stream)
 		for _, str := range source {
 			s.producers = append(s.producers, NewProducer(str))
 		}
-		return s
 	case []any:
-		s := new(Stream)
+		s = new(Stream)
 		for _, src := range source {
 			str, ok := src.(string)
 			if !ok {
@@ -38,14 +39,20 @@ func NewStream(source any) *Stream {
 			}
 			s.producers = append(s.producers, NewProducer(str))
 		}
-		return s
 	case map[string]any:
-		return NewStream(source["url"])
+		s = NewStream(source["url"])
 	case nil:
-		return new(Stream)
+		s = new(Stream)
 	default:
 		panic(core.Caller())
 	}
+
+	// A permanent end closes every consumer, so only wire it for a single
+	// source; with multiple sources another producer may still be alive.
+	if len(s.producers) == 1 {
+		s.producers[0].onEnd = s.closeConsumers
+	}
+	return s
 }
 
 // getProducers returns a stable slice without holding the stream lock during
@@ -93,6 +100,19 @@ func (s *Stream) RemoveConsumer(cons core.Consumer) {
 	s.mu.Unlock()
 
 	s.stopProducers()
+}
+
+// closeConsumers stops every consumer after a producer ends permanently, so
+// clients get an EOF instead of a silent stream.
+func (s *Stream) closeConsumers() {
+	s.mu.Lock()
+	consumers := slices.Clone(s.consumers)
+	s.consumers = nil
+	s.mu.Unlock()
+
+	for _, cons := range consumers {
+		_ = cons.Stop()
+	}
 }
 
 func (s *Stream) AddProducer(prod core.Producer) {

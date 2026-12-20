@@ -403,6 +403,39 @@ func TestReconnectAfterStartFailure(t *testing.T) {
 	}
 }
 
+func TestPermanentProducerErrorStopsStream(t *testing.T) {
+	resetTestStreams(t)
+
+	synctest.Test(t, func(t *testing.T) {
+		conn := &startTestProducer{err: core.ErrNoReconnect}
+		var onEnd atomic.Int32
+		p := &Producer{
+			url:      "permanent:camera",
+			conn:     conn,
+			state:    stateStart,
+			workerID: 1,
+			onEnd:    func() { onEnd.Add(1) },
+		}
+		HandleFunc("permanent", func(string) (core.Producer, error) {
+			t.Error("permanent producer error triggered a reconnect")
+			return nil, errors.New("unexpected")
+		})
+
+		go p.worker(conn, 1)
+		synctest.Wait()
+
+		p.mu.Lock()
+		state, current := p.state, p.conn
+		p.mu.Unlock()
+		if state != stateNone || current != nil {
+			t.Fatal("permanent producer error left the producer running")
+		}
+		if got := onEnd.Load(); got != 1 {
+			t.Fatalf("onEnd calls = %d, want 1", got)
+		}
+	})
+}
+
 func TestReconnectAfterLongRunningProducer(t *testing.T) {
 	resetTestStreams(t)
 

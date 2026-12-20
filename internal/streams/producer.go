@@ -39,6 +39,9 @@ type Producer struct {
 	mu       sync.Mutex
 	workerID int
 
+	// onEnd is called after a permanent producer error stops the stream.
+	onEnd func()
+
 	// infoMu protects url and conn for readers that must not wait for
 	// Dial or reconnect. Connection writes also hold mu.
 	infoMu sync.Mutex
@@ -248,6 +251,14 @@ func (p *Producer) worker(conn core.Producer, workerID int) {
 		p.mu.Unlock()
 		return
 	}
+	if errors.Is(err, core.ErrNoReconnect) {
+		onEnd := p.stopPermanentlyLocked()
+		p.mu.Unlock()
+		if onEnd != nil {
+			onEnd()
+		}
+		return
+	}
 	p.state = stateReconnect
 	p.mu.Unlock()
 
@@ -294,6 +305,14 @@ func (p *Producer) reconnect(workerID, retry int) {
 	defer p.mu.Unlock()
 
 	if err != nil {
+		if errors.Is(err, core.ErrNoReconnect) {
+			onEnd := p.stopPermanentlyLocked()
+			if onEnd != nil {
+				go onEnd()
+			}
+			return
+		}
+
 		log.Debug().Msgf("[streams] producer=%s", err)
 
 		timeout := time.Minute
@@ -365,6 +384,22 @@ func (p *Producer) pruneSenders() {
 	p.senders = slices.DeleteFunc(p.senders, func(track *core.Receiver) bool {
 		return len(track.Senders()) == 0
 	})
+}
+
+// stopPermanentlyLocked stops a producer that reported core.ErrNoReconnect
+// and invalidates any pending reconnect. The returned callback must be called
+// without p.mu held.
+func (p *Producer) stopPermanentlyLocked() func() {
+	onEnd := p.onEnd
+	p.workerID++
+	p.state = stateNone
+	if p.conn != nil {
+		_ = p.conn.Stop()
+		p.setConnection(nil)
+	}
+	p.receivers = nil
+	p.senders = nil
+	return onEnd
 }
 
 // stopUnused checks and stops the producer under the same lock as reconnect,
